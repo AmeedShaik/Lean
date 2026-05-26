@@ -1,0 +1,14 @@
+# Streamlit configuration for the LEAN backtest dashboard.
+# Tuned so the app runs cleanly on Streamlit Community Cloud.
+
+[server]
+# LEAN results.json files for long backtests (tick data, many orders)
+# can comfortably exceed the 200 MB default. 500 MB is plenty for most
+# CFD/Forex backtests.
+maxUploadSize = 500
+
+[theme]
+base = "dark"
+primaryColor = "#FFB000"          # gold accent (XAUUSD)
+backgroundColor = "#0E1117"
+secondaryBackgroundColor = "#1B1F2A"
