@@ -27,7 +27,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -131,6 +131,65 @@ def extract_equity_curve(results: Dict[str, Any]) -> pd.DataFrame:
     return _parse_series_values(values).rename(columns={"value": "equity"})
 
 
+def extract_benchmark(results: Dict[str, Any]) -> pd.DataFrame:
+    """Extract the Benchmark price series, if LEAN emitted one.
+
+    LEAN writes benchmark prices to ``Charts -> Benchmark -> Series ->
+    Benchmark -> Values``. Returns an empty DataFrame if no benchmark
+    is present in the results.
+
+    Returns a DataFrame with columns ``[time, benchmark]`` (UTC-aware).
+    """
+    try:
+        values = results["Charts"]["Benchmark"]["Series"]["Benchmark"]["Values"]
+    except KeyError:
+        return pd.DataFrame(columns=["time", "benchmark"])
+
+    return _parse_series_values(values).rename(columns={"value": "benchmark"})
+
+
+def compute_drawdown(equity: pd.DataFrame) -> pd.DataFrame:
+    """Compute the running drawdown from peak, in percent.
+
+    Drawdown at time t is ``(equity_t - max(equity_0..t)) / max(...) * 100``,
+    so values are <= 0. Useful both for the dashboard and for Power BI
+    (drawdown analytics, max-drawdown duration).
+
+    Returns a DataFrame with columns ``[time, drawdown_pct]``.
+    """
+    if equity.empty:
+        return pd.DataFrame(columns=["time", "drawdown_pct"])
+
+    running_max = equity["equity"].cummax()
+    drawdown_pct = (equity["equity"] - running_max) / running_max * 100.0
+    return pd.DataFrame(
+        {"time": equity["time"].values, "drawdown_pct": drawdown_pct.values}
+    )
+
+
+def compute_daily_pnl(equity: pd.DataFrame) -> pd.DataFrame:
+    """Resample the equity curve to daily and compute day-over-day PnL.
+
+    The equity curve is sampled at LEAN's chart resolution (often
+    sub-daily); we take the last point of each UTC day and diff. The
+    first day has no prior reference and is dropped.
+
+    Returns a DataFrame with columns ``[date, pnl, equity_close]``.
+    """
+    if equity.empty:
+        return pd.DataFrame(columns=["date", "pnl", "equity_close"])
+
+    daily = (
+        equity.set_index("time")["equity"]
+        .resample("1D")
+        .last()
+        .dropna()
+    )
+    pnl = daily.diff()
+    out = pd.DataFrame({"date": daily.index, "equity_close": daily.values, "pnl": pnl.values})
+    return out.dropna(subset=["pnl"]).reset_index(drop=True)
+
+
 def extract_orders(results: Dict[str, Any]) -> pd.DataFrame:
     """Extract executed orders into a tidy DataFrame.
 
@@ -190,8 +249,15 @@ def export_csvs(
     equity: pd.DataFrame,
     orders: pd.DataFrame,
     out_dir: str | os.PathLike = ".",
-) -> Tuple[Path, Path]:
-    """Write ``equity_curve.csv`` and ``orders.csv`` into ``out_dir``.
+    drawdown: pd.DataFrame | None = None,
+    daily_pnl: pd.DataFrame | None = None,
+) -> Dict[str, Path]:
+    """Write the cleaned DataFrames into ``out_dir`` as CSVs.
+
+    Always writes ``equity_curve.csv`` and ``orders.csv``. If the optional
+    ``drawdown`` / ``daily_pnl`` frames are supplied, also writes
+    ``drawdown.csv`` and ``daily_pnl.csv`` so the same files can drive the
+    Power BI Equity Market Intelligence Report directly.
 
     * Timestamps are written as ISO 8601 with offset so Power BI parses them
       deterministically regardless of the user's locale.
@@ -200,17 +266,43 @@ def export_csvs(
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    eq_path = out_dir / "equity_curve.csv"
-    od_path = out_dir / "orders.csv"
+    written: Dict[str, Path] = {}
 
+    eq_path = out_dir / "equity_curve.csv"
     equity.to_csv(eq_path, index=False, date_format="%Y-%m-%dT%H:%M:%S%z")
+    written["equity_curve"] = eq_path
+
+    od_path = out_dir / "orders.csv"
     orders.to_csv(
         od_path,
         index=False,
         date_format="%Y-%m-%dT%H:%M:%S%z",
         float_format="%.6f",
     )
-    return eq_path, od_path
+    written["orders"] = od_path
+
+    if drawdown is not None and not drawdown.empty:
+        dd_path = out_dir / "drawdown.csv"
+        drawdown.to_csv(
+            dd_path,
+            index=False,
+            date_format="%Y-%m-%dT%H:%M:%S%z",
+            float_format="%.6f",
+        )
+        written["drawdown"] = dd_path
+
+    if daily_pnl is not None and not daily_pnl.empty:
+        dp_path = out_dir / "daily_pnl.csv"
+        daily_pnl.to_csv(
+            dp_path,
+            index=False,
+            date_format="%Y-%m-%d",
+            float_format="%.6f",
+        )
+        written["daily_pnl"] = dp_path
+
+    return written
+
 
 
 # ---------------------------------------------------------------------------
@@ -267,7 +359,10 @@ def render_dashboard() -> None:
 
     stats = extract_statistics(results)
     equity = extract_equity_curve(results)
+    benchmark = extract_benchmark(results)
     orders = extract_orders(results)
+    drawdown = compute_drawdown(equity)
+    daily_pnl = compute_daily_pnl(equity)
 
     # ---- Headline metrics --------------------------------------------------
     st.subheader("Headline statistics")
@@ -283,11 +378,23 @@ def render_dashboard() -> None:
     with st.expander("All statistics"):
         st.json(stats)
 
-    # ---- Equity curve ------------------------------------------------------
+    # ---- Equity curve (with optional benchmark overlay) -------------------
     st.subheader("Equity curve")
     if equity.empty:
         st.warning("No equity curve points found in results.json.")
     else:
+        show_benchmark = False
+        if not benchmark.empty:
+            show_benchmark = st.checkbox(
+                "Overlay benchmark (rebased to starting equity)",
+                value=True,
+                help=(
+                    "LEAN's benchmark is a price series. We rebase it so its "
+                    "first point matches the starting equity value, which "
+                    "makes a like-for-like visual comparison."
+                ),
+            )
+
         fig = go.Figure()
         fig.add_trace(
             go.Scatter(
@@ -295,20 +402,103 @@ def render_dashboard() -> None:
                 y=equity["equity"],
                 mode="lines",
                 name="Equity",
-                line=dict(width=2),
+                line=dict(width=2, color="#FFB000"),
                 hovertemplate=(
                     "%{x|%Y-%m-%d %H:%M:%S}<br>$%{y:,.2f}<extra></extra>"
                 ),
             )
         )
+        if show_benchmark:
+            # Rebase benchmark prices so the first sample equals the starting
+            # equity value -- otherwise the two series live on different
+            # scales and the comparison is meaningless.
+            start_equity = float(equity["equity"].iloc[0])
+            start_benchmark = float(benchmark["benchmark"].iloc[0])
+            scale = start_equity / start_benchmark if start_benchmark else 1.0
+            fig.add_trace(
+                go.Scatter(
+                    x=benchmark["time"],
+                    y=benchmark["benchmark"] * scale,
+                    mode="lines",
+                    name="Benchmark (rebased)",
+                    line=dict(width=1.5, dash="dot", color="#5A9CFF"),
+                    hovertemplate=(
+                        "%{x|%Y-%m-%d %H:%M:%S}<br>$%{y:,.2f}<extra>"
+                        "Benchmark</extra>"
+                    ),
+                )
+            )
         fig.update_layout(
             xaxis_title="Time (UTC)",
             yaxis_title="Portfolio value (account currency)",
             xaxis=dict(rangeslider=dict(visible=True), type="date"),
             margin=dict(l=10, r=10, t=30, b=10),
             height=480,
+            legend=dict(orientation="h", yanchor="bottom", y=1.02),
         )
         st.plotly_chart(fig, use_container_width=True)
+
+    # ---- Drawdown ----------------------------------------------------------
+    st.subheader("Drawdown from peak (%)")
+    if drawdown.empty:
+        st.info("No drawdown data (equity curve is empty).")
+    else:
+        dd_fig = go.Figure()
+        dd_fig.add_trace(
+            go.Scatter(
+                x=drawdown["time"],
+                y=drawdown["drawdown_pct"],
+                mode="lines",
+                name="Drawdown %",
+                fill="tozeroy",
+                line=dict(width=1.2, color="#E74C3C"),
+                hovertemplate=(
+                    "%{x|%Y-%m-%d %H:%M:%S}<br>%{y:.2f}%<extra></extra>"
+                ),
+            )
+        )
+        dd_fig.update_layout(
+            xaxis_title="Time (UTC)",
+            yaxis_title="Drawdown (%)",
+            yaxis=dict(ticksuffix="%"),
+            margin=dict(l=10, r=10, t=10, b=10),
+            height=300,
+        )
+        st.plotly_chart(dd_fig, use_container_width=True)
+
+    # ---- Daily PnL bars ----------------------------------------------------
+    st.subheader("Daily PnL (account currency)")
+    if daily_pnl.empty:
+        st.info("Backtest is too short to derive a daily PnL series.")
+    else:
+        colors = ["#2ECC71" if v >= 0 else "#E74C3C" for v in daily_pnl["pnl"]]
+        pnl_fig = go.Figure()
+        pnl_fig.add_trace(
+            go.Bar(
+                x=daily_pnl["date"],
+                y=daily_pnl["pnl"],
+                marker_color=colors,
+                name="Daily PnL",
+                hovertemplate="%{x|%Y-%m-%d}<br>$%{y:,.2f}<extra></extra>",
+            )
+        )
+        pnl_fig.update_layout(
+            xaxis_title="Date (UTC)",
+            yaxis_title="PnL",
+            margin=dict(l=10, r=10, t=10, b=10),
+            height=320,
+            bargap=0.15,
+        )
+        st.plotly_chart(pnl_fig, use_container_width=True)
+        # Quick win/loss-day stats so the bars are interpretable at a glance.
+        wins = int((daily_pnl["pnl"] > 0).sum())
+        losses = int((daily_pnl["pnl"] < 0).sum())
+        flat = int((daily_pnl["pnl"] == 0).sum())
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Up days", f"{wins}")
+        c2.metric("Down days", f"{losses}")
+        c3.metric("Flat days", f"{flat}")
+        c4.metric("Avg daily PnL", f"${daily_pnl['pnl'].mean():,.2f}")
 
     # ---- Orders ------------------------------------------------------------
     st.subheader(f"Orders ({len(orders):,})")
@@ -334,11 +524,14 @@ def render_dashboard() -> None:
 
     # ---- CSV export --------------------------------------------------------
     st.subheader("Export for Power BI")
-    if st.button("Write equity_curve.csv and orders.csv to disk"):
-        eq_path, od_path = export_csvs(equity, orders, out_dir)
-        st.success(f"Wrote:\n* {eq_path}\n* {od_path}")
+    if st.button("Write equity_curve.csv, orders.csv, drawdown.csv, daily_pnl.csv"):
+        written = export_csvs(equity, orders, out_dir, drawdown, daily_pnl)
+        st.success(
+            "Wrote:\n"
+            + "\n".join(f"* {p}" for p in written.values())
+        )
 
-    # In-browser downloads as a convenience.
+    # In-browser downloads as a convenience (works on Streamlit Cloud too).
     c1, c2 = st.columns(2)
     c1.download_button(
         "Download equity_curve.csv",
@@ -355,6 +548,29 @@ def render_dashboard() -> None:
         ),
         file_name="orders.csv",
         mime="text/csv",
+    )
+    c3, c4 = st.columns(2)
+    c3.download_button(
+        "Download drawdown.csv",
+        data=drawdown.to_csv(
+            index=False,
+            date_format="%Y-%m-%dT%H:%M:%S%z",
+            float_format="%.6f",
+        ),
+        file_name="drawdown.csv",
+        mime="text/csv",
+        disabled=drawdown.empty,
+    )
+    c4.download_button(
+        "Download daily_pnl.csv",
+        data=daily_pnl.to_csv(
+            index=False,
+            date_format="%Y-%m-%d",
+            float_format="%.6f",
+        ),
+        file_name="daily_pnl.csv",
+        mime="text/csv",
+        disabled=daily_pnl.empty,
     )
 
 

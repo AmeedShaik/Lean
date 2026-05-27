@@ -75,7 +75,13 @@ your laptop via the sidebar uploader, and the dashboard will render.
   collapsible view of the full statistics dictionary.
 * **Equity curve** - Plotly line chart with zoom and a range slider, sourced
   from `Charts -> Strategy Equity -> Series -> Equity -> Values`. UNIX
-  timestamps are converted to UTC datetimes.
+  timestamps are converted to UTC datetimes. If `Charts -> Benchmark` is
+  present, the benchmark price series is overlaid (rebased to the starting
+  equity value so the comparison is on the same scale).
+* **Drawdown** - running drawdown-from-peak in percent, computed from the
+  equity curve and rendered as a filled-area Plotly chart.
+* **Daily PnL** - day-over-day change in portfolio value (UTC days),
+  rendered as green/red bars with a small win/loss-day summary underneath.
 * **Orders table** - sortable Streamlit dataframe sourced from `Orders`,
   with numeric `Type`, `Status`, and `Direction` enums mapped to readable
   labels and prices preserved to 5 decimal places (XAUUSD ticks are not
@@ -85,19 +91,24 @@ your laptop via the sidebar uploader, and the dashboard will render.
 
 Use the **Export for Power BI** section to either:
 
-* click *Write equity_curve.csv and orders.csv* (writes into the
-  directory shown in the sidebar, default `./exports` - local runs only), or
+* click *Write equity_curve.csv, orders.csv, drawdown.csv, daily_pnl.csv*
+  (writes into the directory shown in the sidebar, default `./exports` -
+  local runs only), or
 * use the per-file *Download* buttons (works locally and on Cloud).
 
-Both files use ISO 8601 timestamps with offsets so Power BI's locale-aware
-parser handles them deterministically. Floats are written with 6 decimal
-places.
+All four files use ISO 8601 timestamps with offsets (or `YYYY-MM-DD` for
+the daily file) so Power BI's locale-aware parser handles them
+deterministically. Floats are written with 6 decimal places.
 
 ### Suggested Power BI model
 
 * `equity_curve.csv` -> fact table for time-series visuals (line chart of
-  portfolio value, drawdown calculations via DAX).
-* `orders.csv` -> fact table for trade-level analytics (P&L by direction,
+  portfolio value).
+* `drawdown.csv` -> fact table for drawdown analytics (max-drawdown
+  duration, underwater curve).
+* `daily_pnl.csv` -> fact table for trade-day summaries (win-rate by
+  weekday, monthly heatmap, cumulative PnL).
+* `orders.csv` -> fact table for trade-level analytics (PnL by direction,
   fills per day, slippage versus reference price, etc.).
-* A simple Date dimension joined on `time` lets you slice both by
-  day/week/month for the Equity Market Intelligence Report.
+* A simple Date dimension joined on `time` / `date` lets you slice all of
+  them by day/week/month for the Equity Market Intelligence Report.
